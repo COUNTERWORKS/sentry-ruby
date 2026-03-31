@@ -23,12 +23,18 @@ module Sentry
           # Hook into SolidQueue's on_thread_error to capture background thread errors
           # (e.g. connection pool issues, polling errors) that aren't job execution errors.
           if defined?(::SolidQueue)
-             original_handler = ::SolidQueue.on_thread_error
+            original_handler = ::SolidQueue.on_thread_error
 
-             ::SolidQueue.on_thread_error = -> (exception) do
-               Sentry::SolidQueue::ErrorHandler.new.call(exception)
-               original_handler&.call(exception)
-             end
+            ::SolidQueue.on_thread_error = ->(exception) do
+              context = Thread.current[:_sentry_solid_queue_context] || {}
+              retry_info = Thread.current[:_sentry_solid_queue_retry_info] || {}
+
+              Sentry::SolidQueue::ErrorHandler.new.call(exception, context, retry_info)
+              original_handler&.call(exception)
+            ensure
+              Thread.current[:_sentry_solid_queue_context] = nil
+              Thread.current[:_sentry_solid_queue_retry_info] = nil
+            end
           end
 
           # Disable sentry-rails ActiveJob instrumentation for SolidQueue

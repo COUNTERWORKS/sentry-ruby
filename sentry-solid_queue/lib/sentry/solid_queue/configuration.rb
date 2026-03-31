@@ -15,8 +15,12 @@ module Sentry
       # retry if it fails.
       attr_accessor :report_after_job_retries
 
+      # Whether we should inject headers while enqueuing the job in order to have a connected trace
+      attr_accessor :propagate_traces
+
       def initialize
         @report_after_job_retries = false
+        @propagate_traces = true
       end
     end
   end

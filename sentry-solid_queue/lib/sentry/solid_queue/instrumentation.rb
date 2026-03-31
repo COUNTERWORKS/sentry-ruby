@@ -10,13 +10,14 @@ module Sentry
           next block.call unless Sentry.initialized?
           next block.call unless job.class.queue_adapter_name == "solid_queue"
 
-          # around_enqueue (Client-side) logic
           sentry_context = {
-            "user" => Sentry.get_current_scope.user,
-            "trace_propagation_headers" => Sentry.get_trace_propagation_headers
+            "user" => Sentry.get_current_scope.user
           }
 
-          # Compact context to avoid sending empty keys
+          if Sentry.configuration.solid_queue.propagate_traces
+            sentry_context["trace_propagation_headers"] = Sentry.get_trace_propagation_headers
+          end
+
           sentry_context.compact!
 
           job.instance_variable_set(:@_sentry_context, sentry_context) unless sentry_context.empty?
@@ -37,11 +38,9 @@ module Sentry
 
           sentry_context = job.instance_variable_get(:@_sentry_context) || {}
 
-          # Setup Scope
           Sentry.clone_hub_to_current_thread
           scope = Sentry.get_current_scope
 
-          # Restore user from context
           if (user = sentry_context["user"])
             scope.set_user(user)
           end
@@ -59,13 +58,19 @@ module Sentry
           context_filter = Sentry::SolidQueue::ContextFilter.new(context)
           scope.set_transaction_name(context_filter.transaction_name, source: :task)
 
-          # Fix: Assign the started transaction (new or continued)
           transaction = Sentry.start_transaction(transaction: Sentry.continue_trace(
             sentry_context["trace_propagation_headers"] || {},
             name: scope.transaction_name,
             op: "queue.process",
             origin: "auto.queue.solid_queue"
           ))
+
+          finish_transaction = ->(txn, status) {
+            return unless txn
+            txn.set_http_status(status)
+            txn.finish
+          }
+
           if transaction
             scope.set_span(transaction)
 
@@ -83,27 +88,30 @@ module Sentry
             end
           end
 
+          # Store context in thread-local for ErrorHandler access via on_thread_error
+          Thread.current[:_sentry_solid_queue_context] = context
+          Thread.current[:_sentry_solid_queue_retry_info] = {
+            executions: job.executions
+          }
+
           begin
             block.call
-            transaction&.set_http_status(200)
           rescue Exception => e
-            Sentry::SolidQueue::ErrorHandler.new.call(e, context)
-            transaction&.set_http_status(500)
+            finish_transaction.call(transaction, 500)
             raise
-          ensure
-            transaction&.finish
           end
 
+          finish_transaction.call(transaction, 200)
           scope.clear
+          Thread.current[:_sentry_solid_queue_context] = nil
+          Thread.current[:_sentry_solid_queue_retry_info] = nil
         end
       end
 
-      # Override ActiveJob's serialize to persist sentry context across processes.
       def serialize
         super.merge("_sentry_context" => @_sentry_context)
       end
 
-      # Override ActiveJob's deserialize to restore sentry context from persisted data.
       def deserialize(job_data)
         super
         @_sentry_context = job_data["_sentry_context"]
