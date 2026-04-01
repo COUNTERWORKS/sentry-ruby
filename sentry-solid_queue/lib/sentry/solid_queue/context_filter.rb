@@ -23,17 +23,17 @@ module Sentry
 
       private
 
-      def filter_context(hash)
-        case hash
+      def filter_context(value)
+        case value
         when Array
-          hash.map { |arg| filter_context(arg) }
+          value.map { |arg| filter_context(arg) }
         when Hash
-          Hash[hash.map { |key, value| filter_context_hash(key, value) }]
+          Hash[value.map { |k, v| filter_context_hash(k, v) }]
         else
-          if has_global_id? && hash.is_a?(GlobalID)
-            hash.to_s
+          if has_global_id? && value.is_a?(GlobalID)
+            value.to_s
           else
-            hash
+            value
           end
         end
       end
