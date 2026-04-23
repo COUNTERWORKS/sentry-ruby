@@ -3,14 +3,18 @@
 module Sentry
   module SolidQueue
     class ContextFilter
+      ACTIVEJOB_RESERVED_PREFIX_REGEX = /^_aj_/
+      SOLID_QUEUE_NAME = "SolidQueue"
+
       attr_reader :context
 
       def initialize(context)
         @context = context
+        @has_global_id = defined?(GlobalID)
       end
 
       def transaction_name
-        "SolidQueue/#{context["class"]}"
+        "#{SOLID_QUEUE_NAME}/#{context["class"]}"
       end
 
       def filtered
@@ -19,11 +23,29 @@ module Sentry
 
       private
 
-      def filter_context(context)
-        # ActiveJob arguments can be complex, Sentry usually expects primitives or simple hashes.
-        # We might want to filter or format args here if needed.
-        # For now, return as is, relying on Sentry's payload cleaning.
-        context.dup
+      def filter_context(value)
+        case value
+        when Array
+          value.map { |arg| filter_context(arg) }
+        when Hash
+          Hash[value.map { |k, v| filter_context_hash(k, v) }]
+        else
+          if has_global_id? && value.is_a?(GlobalID)
+            value.to_s
+          else
+            value
+          end
+        end
+      end
+
+      def filter_context_hash(key, value)
+        key_s = key.to_s
+        key_s = key_s.sub(ACTIVEJOB_RESERVED_PREFIX_REGEX, "") if key_s.match?(ACTIVEJOB_RESERVED_PREFIX_REGEX)
+        [key_s, filter_context(value)]
+      end
+
+      def has_global_id?
+        @has_global_id
       end
     end
   end

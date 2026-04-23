@@ -84,6 +84,19 @@ RSpec.describe Sentry::SolidQueue::Instrumentation do
 
       expect(block).to have_received(:call)
     end
+
+    context "when propagate_traces is false" do
+      before do
+        Sentry.configuration.solid_queue.propagate_traces = false
+      end
+
+      it "does not include trace propagation headers" do
+        job_class.run_enqueue(job, block)
+
+        sentry_context = job.instance_variable_get(:@_sentry_context)
+        expect(sentry_context).not_to have_key("trace_propagation_headers")
+      end
+    end
   end
 
   describe ".around_perform" do
@@ -135,7 +148,7 @@ RSpec.describe Sentry::SolidQueue::Instrumentation do
       end
     end
 
-    it "captures exception" do
+    it "finishes transaction with error status on exception but does not capture exception" do
       allow(block).to receive(:call).and_raise("boom")
 
       expect do
@@ -143,15 +156,48 @@ RSpec.describe Sentry::SolidQueue::Instrumentation do
       end.to raise_error("boom")
 
       events = Sentry.get_current_client.transport.events
-      # Transaction + Error
-      expect(events.count).to eq(2)
+      # Transaction only (no error event from around_perform)
+      expect(events.count).to eq(1)
 
-      transaction = events.find { |e| e.type == "transaction" }
+      transaction = events.first
+      expect(transaction.type).to eq("transaction")
       expect(transaction.contexts.dig(:trace, :status)).to eq("internal_error")
+    end
 
-      error_event = events.find { |e| e.is_a?(Sentry::ErrorEvent) }
-      expect(error_event.exception.values.first.value).to match("boom")
-      expect(error_event.exception.values.first.mechanism.type).to eq("solid_queue")
+    it "does not clear scope on exception (preserved for ErrorHandler)" do
+      allow(block).to receive(:call).and_raise("boom")
+
+      expect do
+        job_class.run_perform(job, block)
+      end.to raise_error("boom")
+
+      scope = Sentry.get_current_scope
+      expect(scope.tags).to include(queue: "default")
+    end
+
+    it "clears thread-local context after successful completion" do
+      job_class.run_perform(job, block)
+
+      expect(Thread.current[:_sentry_solid_queue_context]).to be_nil
+      expect(Thread.current[:_sentry_solid_queue_retry_info]).to be_nil
+    end
+
+    it "preserves thread-local context on exception (for ErrorHandler)" do
+      allow(block).to receive(:call).and_raise("boom")
+
+      expect do
+        job_class.run_perform(job, block)
+      end.to raise_error("boom")
+
+      expect(Thread.current[:_sentry_solid_queue_context]).to eq({
+        "class" => "MyJob",
+        "job_id" => "job123",
+        "queue_name" => "default",
+        "arguments" => []
+      })
+      expect(Thread.current[:_sentry_solid_queue_retry_info]).to eq({
+        executions: 0
+      })
     end
 
     context "when adapter is not solid_queue" do
